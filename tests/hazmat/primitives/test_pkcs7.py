@@ -3,9 +3,13 @@
 # for complete details.
 
 
+import base64
 import contextlib
+import datetime
 import email.parser
 import os
+import subprocess
+import sys
 import typing
 from email.message import EmailMessage
 
@@ -13,6 +17,7 @@ import pytest
 
 from cryptography import exceptions, x509
 from cryptography.exceptions import _Reasons
+from cryptography.hazmat.bindings._rust import openssl as rust_openssl
 from cryptography.hazmat.bindings._rust import test_support
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
@@ -858,6 +863,339 @@ class TestPKCS7SignatureBuilder:
         assert (
             sig.count(rsa_cert.public_bytes(serialization.Encoding.DER)) == 2
         )
+
+
+# OpenSSL's CVE-2026-45447 regression input
+# (test/smime-eml/pkcs7-empty-digest-set.eml): a multipart/signed S/MIME
+# message whose detached signedData carries an empty digestAlgorithms SET.
+_PKCS7_EMPTY_DIGEST_SET_EML = (
+    b"MIME-Version: 1.0\n"
+    b"Content-Type: multipart/signed; "
+    b'protocol="application/x-pkcs7-signature"; micalg="sha-256"; '
+    b'boundary="----E0314CC5D732C92AE2D7A3BACDCDCFCE"\n'
+    b"\n"
+    b"This is an S/MIME signed message\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE\n"
+    b"This is the content to be signed.\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE\n"
+    b'Content-Type: application/x-pkcs7-signature; name="smime.p7s"\n'
+    b"Content-Transfer-Encoding: base64\n"
+    b'Content-Disposition: attachment; filename="smime.p7s"\n'
+    b"\n"
+    b"MIIFWgYJKoZIhvcNAQcCoIIFSzCCBUcCAQExADALBgkqhkiG9w0BBwGgggLuMIIC\n"
+    b"6jCCAdKgAwIBAgIUL5E46FxyhsT7C3G1NS27OtR7XAowDQYJKoZIhvcNAQELBQAw\n"
+    b"FTETMBEGA1UEAwwKUG9DIFNpZ25lcjAeFw0yNjA1MDgxMDIwNDhaFw0yNzA1MDgx\n"
+    b"MDIwNDhaMBUxEzARBgNVBAMMClBvQyBTaWduZXIwggEiMA0GCSqGSIb3DQEBAQUA\n"
+    b"A4IBDwAwggEKAoIBAQDSSu/gupmIlclvmTMHiqOrCqmB8NRTjAMoI//MPJrnFXYp\n"
+    b"FjDPMk7Y/kCcHztudaIvADkowaFtOm4oMinQFhjwCNCo5K5WrrlAitnpcd5QH2nA\n"
+    b"iVZXjjohQUJEd7n33AGqTwo5EGaCK+alAZL7tA7bdhNi/aZ33L3bUNYqoHbXiNsE\n"
+    b"u1tj8frLfIjduOt0TMPSOrrFjjEsrL3T3tg+HmxpalDHz7E6o9zJu0wlk8bcR2Xk\n"
+    b"mpX8RdYCu7K9m39N1F2WKa9WJh24NQLpWRfwD213jaIFK2EXy/XHePDUeiMYtVOV\n"
+    b"oovCSmY7OqowupA7J+4dcsnRjFqgZECctHhAfk+PAgMBAAGjMjAwMB0GA1UdDgQW\n"
+    b"BBRZlupXNYq4fny0SE76sr/CdQ2DUTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\n"
+    b"DQEBCwUAA4IBAQANOlttTWVz620JNTrPzhiR4x9+5UiF4GSqv8BRJQFj3Xh7fsUp\n"
+    b"+3GDs9M27f4FVh3utJsjt7Sa9ZWLpBVdgjGBwGLAtPsoYMjhnUgZTUvwEk5+aXyv\n"
+    b"zJxn4I7mMbDhlNCMHcVtGdtA+2UOEuvdGfuEilpzPsV8DzM1K3xU5bSWoo0BRFKK\n"
+    b"srHkyEfxCFPAQOcX80ZbMO6zdcXeJjC6mQXGqy2aqeQob0vuSZJ7QHZBlRjY5YHR\n"
+    b"wWlIqG8G3Eist16iTqdX2PQFZT1/QAEQ/LnXARTUUjUroccdci8YNASoeHDpcjRL\n"
+    b"MBrN+QBNZVt5qLhDogwZb2ZwqKfZ8Aqg3oAkMYICPzCCAjsCAQEwLTAVMRMwEQYD\n"
+    b"VQQDDApQb0MgU2lnbmVyAhQvkTjoXHKGxPsLcbU1Lbs61HtcCjANBglghkgBZQME\n"
+    b"AgEFAKCB5DAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP\n"
+    b"Fw0yNjA1MDgxMDIwNDhaMC8GCSqGSIb3DQEJBDEiBCAvyoHfycLqb8UzVPizy1uA\n"
+    b"o3h7tza3HebeiJaSnpIJHzB5BgkqhkiG9w0BCQ8xbDBqMAsGCWCGSAFlAwQBKjAL\n"
+    b"BglghkgBZQMEARYwCwYJYIZIAWUDBAECMAoGCCqGSIb3DQMHMA4GCCqGSIb3DQMC\n"
+    b"AgIAgDANBggqhkiG9w0DAgIBQDAHBgUrDgMCBzANBggqhkiG9w0DAgIBKDANBgkq\n"
+    b"hkiG9w0BAQEFAASCAQBIpl7U2j4YiU1vdZHyx2dCK41ZahtTVOB4RVJcrmopgans\n"
+    b"fICdkSTfb0dVqc13++bYn4i1b2R2os5YIkoGxdrM5aZB7KF9r1xwgrendTF4/BwP\n"
+    b"gQq2khNtKebv9Yr0kOPynFIsgx5BHk99wrzfwidJUFuJJgQ9W0YOf7EGkbnZvPT+\n"
+    b"hV0aeLmJAb5jjWhbDciqUjR3O23JQhzVj4U3vo2TeN7VYmNJsX+fA4sZzIbYSei9\n"
+    b"ps7GZruiRcKgqgUj1l8HjIGMHqd9lccchk/BYyAGxAbgGisntvfJdPZO09wG8rHh\n"
+    b"eS6FYkkXAKBO49WbhE9aVLJH0zgA6gTfyEvOOOS1\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE--\n"
+    b"\n"
+)
+
+# CVE-2026-45447 is fixed in OpenSSL 3.0.21, 3.4.6, 3.5.7, 3.6.3 and 4.0.1.
+# Every older release (including all of 3.1, 3.2 and 3.3) frees the caller's
+# indata BIO when PKCS7_verify() is handed a signedData whose
+# digestAlgorithms SET is empty, so these tests only run against fixed ones.
+_PKCS7_VERIFY_EMPTY_DIGEST_SET_FIXED = [
+    (0x30000150, 0x30100000),
+    (0x30400060, 0x30500000),
+    (0x30500070, 0x30600000),
+    (0x30600030, 0x30700000),
+    (0x40000010, 0x100000000),
+]
+
+
+def _pkcs7_verify_empty_digest_set_fixed(backend) -> bool:
+    if (
+        not backend.pkcs7_supported()
+        or rust_openssl.CRYPTOGRAPHY_IS_LIBRESSL
+    ):
+        return False
+    version = backend.openssl_version_number()
+    return any(
+        low <= version < high
+        for low, high in _PKCS7_VERIFY_EMPTY_DIGEST_SET_FIXED
+    )
+
+
+# Runs test_support.pkcs7_verify() in a child interpreter: on a vulnerable
+# OpenSSL, PKCS7_verify() frees the caller's indata BIO, and releasing that
+# BIO afterwards is a use-after-free that takes the whole process down
+# rather than raising.
+_PKCS7_VERIFY_SCRIPT = """
+import sys
+
+from cryptography import x509
+from cryptography.exceptions import InternalError
+from cryptography.hazmat.bindings._rust import test_support
+from cryptography.hazmat.primitives import serialization
+
+encoding, sig_path, msg_path, cert_path = sys.argv[1:]
+with open(sig_path, "rb") as f:
+    sig = f.read()
+with open(msg_path, "rb") as f:
+    msg = f.read()
+with open(cert_path, "rb") as f:
+    cert = x509.load_der_x509_certificate(f.read())
+try:
+    test_support.pkcs7_verify(
+        getattr(serialization.Encoding, encoding), sig, msg, [cert], []
+    )
+except InternalError as e:
+    print(
+        "InternalError: "
+        + "; ".join(err.reason_text.decode() for err in e.err_code)
+    )
+else:
+    print("verified")
+"""
+
+
+def _pkcs7_verify_in_subprocess(
+    tmp_path,
+    encoding: serialization.Encoding,
+    sig: bytes,
+    msg: bytes,
+    cert: x509.Certificate,
+) -> str:
+    sig_path = tmp_path / "sig"
+    sig_path.write_bytes(sig)
+    msg_path = tmp_path / "msg"
+    msg_path.write_bytes(msg)
+    cert_path = tmp_path / "cert.der"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.DER))
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    # When using pytest-cov it attempts to instrument subprocesses, which we
+    # don't need here.
+    env.pop("COV_CORE_CONFIG", None)
+    env.pop("COV_CORE_DATAFILE", None)
+    env.pop("COV_CORE_SOURCE", None)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _PKCS7_VERIFY_SCRIPT,
+            encoding.name,
+            str(sig_path),
+            str(msg_path),
+            str(cert_path),
+        ],
+        env=env,
+        capture_output=True,
+    )
+    # A crash (e.g. SIGSEGV/SIGABRT from the double free) means the caller's
+    # BIO was freed by PKCS7_verify().
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    return result.stdout.decode("ascii").strip()
+
+
+def _der_read(data: bytes, offset: int) -> typing.Tuple[int, bytes, int]:
+    # Returns the tag, value and end offset of the DER TLV at ``offset``.
+    tag = data[offset]
+    length = data[offset + 1]
+    offset += 2
+    if length & 0x80:
+        num_octets = length & 0x7F
+        length = int.from_bytes(data[offset : offset + num_octets], "big")
+        offset += num_octets
+    end = offset + length
+    assert end <= len(data)
+    return tag, data[offset:end], end
+
+
+def _der_children(data: bytes) -> typing.List[typing.Tuple[int, bytes]]:
+    children = []
+    offset = 0
+    while offset < len(data):
+        tag, value, offset = _der_read(data, offset)
+        children.append((tag, value))
+    return children
+
+
+def _der_write(tag: int, value: bytes) -> bytes:
+    if len(value) < 0x80:
+        return bytes([tag, len(value)]) + value
+    length = len(value).to_bytes((len(value).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(length)]) + length + value
+
+
+def _pkcs7_with_empty_digest_algorithms(der: bytes) -> bytes:
+    # ContentInfo ::= SEQUENCE {
+    #     contentType ContentType,
+    #     content [0] EXPLICIT SignedData }
+    tag, content_info, end = _der_read(der, 0)
+    assert tag == 0x30
+    assert end == len(der)
+    (oid_tag, oid), (explicit_tag, explicit) = _der_children(content_info)
+    assert oid_tag == 0x06
+    # 1.2.840.113549.1.7.2 (signedData)
+    assert oid == b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+    assert explicit_tag == 0xA0
+    [(signed_data_tag, signed_data)] = _der_children(explicit)
+    assert signed_data_tag == 0x30
+    # SignedData ::= SEQUENCE {
+    #     version Version,
+    #     digestAlgorithms DigestAlgorithmIdentifiers,
+    #     ... }
+    fields = _der_children(signed_data)
+    assert fields[0][0] == 0x02
+    digest_algorithms_tag, digest_algorithms = fields[1]
+    assert digest_algorithms_tag == 0x31
+    assert digest_algorithms != b""
+    fields[1] = (0x31, b"")
+    signed_data = b"".join(_der_write(t, v) for t, v in fields)
+    return _der_write(
+        0x30,
+        _der_write(0x06, oid)
+        + _der_write(0xA0, _der_write(0x30, signed_data)),
+    )
+
+
+def _pkcs7_encode(encoding: serialization.Encoding, der: bytes) -> bytes:
+    if encoding is serialization.Encoding.DER:
+        return der
+    b64 = base64.b64encode(der)
+    b64 = b"\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
+    if encoding is serialization.Encoding.PEM:
+        return b"-----BEGIN PKCS7-----\n" + b64 + b"\n-----END PKCS7-----\n"
+    assert encoding is serialization.Encoding.SMIME
+    # A detached multipart/signed message laid out like OpenSSL's vector.
+    boundary = b"----3E8E2A4B1F0C4D5E6A7B8C9D0E1F2A3B"
+    return (
+        b"MIME-Version: 1.0\n"
+        b"Content-Type: multipart/signed; "
+        b'protocol="application/x-pkcs7-signature"; micalg="sha-256"; '
+        b'boundary="' + boundary + b'"\n'
+        b"\n"
+        b"This is an S/MIME signed message\n"
+        b"\n"
+        b"--" + boundary + b"\n"
+        b"hello world\n"
+        b"--" + boundary + b"\n"
+        b'Content-Type: application/x-pkcs7-signature; name="smime.p7s"\n'
+        b"Content-Transfer-Encoding: base64\n"
+        b'Content-Disposition: attachment; filename="smime.p7s"\n'
+        b"\n" + b64 + b"\n"
+        b"\n"
+        b"--" + boundary + b"--\n"
+        b"\n"
+    )
+
+
+@pytest.mark.supported(
+    only_if=_pkcs7_verify_empty_digest_set_fixed,
+    skip_message="Requires OpenSSL with the CVE-2026-45447 PKCS7_verify fix",
+)
+class TestPKCS7VerifyEmptyDigestAlgorithms:
+    # CVE-2026-45447: when the signedData digestAlgorithms SET is empty,
+    # PKCS7_dataInit() returns the caller's indata BIO itself as the digest
+    # chain, and PKCS7_verify() then freed that caller-owned BIO on its way
+    # out, so the caller's own BIO_free() was a use-after-free.
+    def test_openssl_smime_vector(self, backend, tmp_path):
+        message = email.parser.BytesParser().parsebytes(
+            _PKCS7_EMPTY_DIGEST_SET_EML
+        )
+        payload = message.get_payload()
+        assert isinstance(payload, list)
+        content, signature = payload
+        assert isinstance(content, email.message.Message)
+        assert isinstance(signature, email.message.Message)
+        signed_data = content.get_payload()
+        assert isinstance(signed_data, str)
+        [cert] = pkcs7.load_der_pkcs7_certificates(
+            signature.get_payload(decode=True)
+        )
+
+        result = _pkcs7_verify_in_subprocess(
+            tmp_path,
+            serialization.Encoding.SMIME,
+            _PKCS7_EMPTY_DIGEST_SET_EML,
+            signed_data.encode(),
+            cert,
+        )
+        assert result.startswith("InternalError: ")
+        # The vector's self-signed signer is only valid until 2027-05-08.
+        # While it is, certificate verification succeeds and PKCS7_verify()
+        # goes on to read the content through the caller's BIO, i.e. it
+        # takes the path that used to free that BIO.
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
+            assert "unable to find message digest" in result
+
+    @pytest.mark.parametrize(
+        "encoding",
+        [
+            serialization.Encoding.DER,
+            serialization.Encoding.PEM,
+            serialization.Encoding.SMIME,
+        ],
+    )
+    def test_signed_data_with_empty_digest_algorithms(
+        self, backend, tmp_path, encoding
+    ):
+        # Same attack as OpenSSL's vector, built from the (non-expiring)
+        # test CA so it keeps reaching the vulnerable path.
+        data = b"hello world"
+        cert, key = _load_cert_key()
+        sig = (
+            pkcs7.PKCS7SignatureBuilder()
+            .set_data(data)
+            .add_signer(cert, key, hashes.SHA256())
+            .sign(
+                serialization.Encoding.DER,
+                [pkcs7.PKCS7Options.DetachedSignature],
+            )
+        )
+        bad_sig = _pkcs7_with_empty_digest_algorithms(sig)
+        # Still a well-formed signedData carrying the signer's certificate,
+        # it just no longer lists any digest algorithm.
+        assert pkcs7.load_der_pkcs7_certificates(bad_sig) == [cert]
+
+        # The untouched signature verifies.
+        assert (
+            _pkcs7_verify_in_subprocess(
+                tmp_path, encoding, _pkcs7_encode(encoding, sig), data, cert
+            )
+            == "verified"
+        )
+
+        result = _pkcs7_verify_in_subprocess(
+            tmp_path, encoding, _pkcs7_encode(encoding, bad_sig), data, cert
+        )
+        assert result.startswith("InternalError: ")
+        # The signer certificate chains to the store, so PKCS7_verify() gets
+        # past certificate verification and reads the content through the
+        # caller's BIO before it finds no digest to check the signature with.
+        assert "unable to find message digest" in result
 
 
 def _load_rsa_cert_key():
