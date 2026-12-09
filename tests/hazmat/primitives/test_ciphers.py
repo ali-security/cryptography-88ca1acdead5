@@ -236,6 +236,32 @@ class TestCipherUpdateInto:
         with pytest.raises((TypeError, BufferError)):
             encryptor.update_into(b"testing", buf)
 
+    @pytest.mark.parametrize("step", [-1, 2])
+    def test_update_into_non_contiguous_buffer(self, step, backend):
+        key = b"\x00" * 16
+        c = ciphers.Cipher(AES(key), modes.ECB(), backend)
+        encryptor = c.encryptor()
+        backing = bytearray(64)
+        buf = memoryview(backing)[::step]
+        with pytest.raises((TypeError, BufferError)):
+            encryptor.update_into(b"\x00" * 16, buf)
+        assert backing == bytearray(64)
+        with pytest.raises((TypeError, BufferError)):
+            encryptor.update_into(memoryview(bytearray(32))[::step], backing)
+        assert backing == bytearray(64)
+
+    def test_update_into_contiguous_memoryview_slice(self, backend):
+        key = b"\x00" * 16
+        c = ciphers.Cipher(AES(key), modes.ECB(), backend)
+        encryptor = c.encryptor()
+        backing = bytearray(48)
+        res = encryptor.update_into(b"\x00" * 16, memoryview(backing)[16:])
+        assert res == 16
+        assert backing[:16] == bytearray(16)
+        assert backing[16:32] == binascii.unhexlify(
+            b"66e94bd4ef8a2c3b884cfa59ca342b2e"
+        )
+
     @pytest.mark.supported(
         only_if=lambda backend: backend.cipher_supported(
             AES(b"\x00" * 16), modes.GCM(b"\x00" * 12)

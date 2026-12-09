@@ -36,6 +36,11 @@ fn _extract_buffer_length(
             "Buffer is not writable.",
         ));
     };
+    if !buf.is_c_contiguous() {
+        return Err(pyo3::exceptions::PyBufferError::new_err(
+            "Buffer is not contiguous.",
+        ));
+    }
     let ptr = buf.buf_ptr() as usize;
     let len = buf.len_bytes();
     Ok((Some(buf), ptr, len))
@@ -60,6 +65,16 @@ fn _extract_buffer_length<'p>(
         let errmsg = generate_non_convertible_buffer_error_msg(pyobj);
         pyo3::exceptions::PyTypeError::new_err(errmsg)
     })?;
+    // `ffi.from_buffer` does not reject non-contiguous buffers on every
+    // implementation (e.g. PyPy), so check explicitly.
+    let c_contiguous = pyo3::types::PyMemoryView::from(pyobj)?
+        .getattr(pyo3::intern!(py, "c_contiguous"))?
+        .extract::<bool>()?;
+    if !c_contiguous {
+        return Err(pyo3::exceptions::PyBufferError::new_err(
+            "Buffer is not contiguous.",
+        ));
+    }
     let ptrval = types::FFI_CAST
         .get(py)?
         .call1((pyo3::intern!(py, "uintptr_t"), bufobj.clone()))?
