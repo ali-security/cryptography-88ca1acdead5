@@ -6,14 +6,17 @@ import datetime
 import os
 from functools import lru_cache
 from ipaddress import IPv4Address
-from typing import Optional, Type
+from typing import List, Optional, Type
 
 import pytest
 
 from cryptography import utils, x509
 from cryptography.hazmat._oid import ExtendedKeyUsageOID
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509 import ExtensionType
 from cryptography.x509.general_name import DNSName, IPAddress
+from cryptography.x509.oid import NameOID
 from cryptography.x509.verification import (
     Criticality,
     ExtensionPolicy,
@@ -653,3 +656,218 @@ class TestCustomExtensionPolicies:
             builder.build_server_verifier(DNSName("wrong.io")).verify(
                 self.leaf, []
             )
+
+
+class TestNameConstraints:
+    # Regression tests for CVE-2026-34073: a wildcard DNS SAN must not be
+    # able to slip past a DNS name constraint that it overlaps.
+    validation_time = datetime.datetime(2025, 6, 1)
+
+    @staticmethod
+    def _build_chain(
+        permitted: Optional[List[str]],
+        excluded: Optional[List[str]],
+        san: str,
+    ):
+        not_before = datetime.datetime(2024, 1, 1)
+        not_after = datetime.datetime(2030, 1, 1)
+        permitted_subtrees = (
+            [DNSName(n) for n in permitted] if permitted is not None else None
+        )
+        excluded_subtrees = (
+            [DNSName(n) for n in excluded] if excluded is not None else None
+        )
+
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        root_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, "Name Constraints CA")]
+        )
+        root = (
+            x509.CertificateBuilder()
+            .subject_name(root_name)
+            .issuer_name(root_name)
+            .public_key(root_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(
+                    root_key.public_key()
+                ),
+                critical=False,
+            )
+            .add_extension(
+                x509.NameConstraints(
+                    permitted_subtrees=permitted_subtrees,
+                    excluded_subtrees=excluded_subtrees,
+                ),
+                critical=True,
+            )
+            .sign(root_key, hashes.SHA256())
+        )
+
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, san)])
+            )
+            .issuer_name(root_name)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(
+                x509.SubjectAlternativeName([DNSName(san)]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    root_key.public_key()
+                ),
+                critical=False,
+            )
+            .sign(root_key, hashes.SHA256())
+        )
+
+        return root, leaf
+
+    @pytest.mark.parametrize(
+        ("permitted", "excluded", "peer"),
+        [
+            # The excluded subtree is more specific than the wildcard, but
+            # `*.example.com` can still expand to `bar.example.com`.
+            (None, ["bar.example.com"], "bar.example.com"),
+            (None, ["bar.example.com"], "foo.example.com"),
+            # Same, alongside a permitted subtree that contains the wildcard
+            # (the x509-limbo `cve::cve-2025-61727` chain).
+            (["example.com"], ["bar.example.com"], "bar.example.com"),
+            (["example.com"], ["bar.example.com"], "foo.example.com"),
+            # The excluded subtree contains the wildcard's base name.
+            (None, ["example.com"], "foo.example.com"),
+            (None, ["com"], "foo.example.com"),
+        ],
+    )
+    def test_wildcard_san_excluded(self, permitted, excluded, peer):
+        root, leaf = self._build_chain(permitted, excluded, "*.example.com")
+        builder = (
+            PolicyBuilder().store(Store([root])).time(self.validation_time)
+        )
+
+        with pytest.raises(
+            VerificationError,
+            match="excluded name constraint matched SAN",
+        ):
+            builder.build_server_verifier(DNSName(peer)).verify(leaf, [])
+        with pytest.raises(
+            VerificationError,
+            match="excluded name constraint matched SAN",
+        ):
+            builder.build_client_verifier().verify(leaf, [])
+
+    @pytest.mark.parametrize(
+        ("permitted", "peer"),
+        [
+            # A permitted subtree more specific than the wildcard does not
+            # contain every name the wildcard can expand to: `*.example.com`
+            # is not permitted by `foo.example.com`, since it can also be
+            # `bar.example.com`.
+            (["foo.example.com"], "bar.example.com"),
+            (["foo.example.com"], "foo.example.com"),
+            (["bar.foo.example.com"], "foo.example.com"),
+            # Unrelated permitted subtrees.
+            (["example.org"], "foo.example.com"),
+            (["badexample.com"], "foo.example.com"),
+        ],
+    )
+    def test_wildcard_san_not_permitted(self, permitted, peer):
+        root, leaf = self._build_chain(permitted, None, "*.example.com")
+        builder = (
+            PolicyBuilder().store(Store([root])).time(self.validation_time)
+        )
+
+        with pytest.raises(
+            VerificationError,
+            match="no permitted name constraints matched SAN",
+        ):
+            builder.build_server_verifier(DNSName(peer)).verify(leaf, [])
+        with pytest.raises(
+            VerificationError,
+            match="no permitted name constraints matched SAN",
+        ):
+            builder.build_client_verifier().verify(leaf, [])
+
+    @pytest.mark.parametrize(
+        ("permitted", "excluded"),
+        [
+            (["example.com"], None),
+            (["com"], None),
+            # `baz.bar.example.com` lies two labels below `example.com`, so
+            # `*.example.com` can never expand into it.
+            (None, ["baz.bar.example.com"]),
+            (None, ["example.org"]),
+            (["example.com"], ["baz.bar.example.com"]),
+        ],
+    )
+    def test_wildcard_san_allowed(self, permitted, excluded):
+        root, leaf = self._build_chain(permitted, excluded, "*.example.com")
+        builder = (
+            PolicyBuilder().store(Store([root])).time(self.validation_time)
+        )
+
+        verifier = builder.build_server_verifier(DNSName("foo.example.com"))
+        assert verifier.verify(leaf, []) == [leaf, root]
+
+        verified_client = builder.build_client_verifier().verify(leaf, [])
+        assert verified_client.chain == [leaf, root]
+        assert verified_client.subjects == [DNSName("*.example.com")]
+
+    @pytest.mark.parametrize(
+        ("permitted", "excluded", "san", "match"),
+        [
+            (
+                None,
+                ["bar.example.com"],
+                "bar.example.com",
+                "excluded name constraint matched SAN",
+            ),
+            (
+                None,
+                ["example.com"],
+                "foo.example.com",
+                "excluded name constraint matched SAN",
+            ),
+            (
+                ["foo.example.com"],
+                None,
+                "bar.example.com",
+                "no permitted name constraints matched SAN",
+            ),
+        ],
+    )
+    def test_exact_san_rejected(self, permitted, excluded, san, match):
+        root, leaf = self._build_chain(permitted, excluded, san)
+        builder = (
+            PolicyBuilder().store(Store([root])).time(self.validation_time)
+        )
+
+        with pytest.raises(VerificationError, match=match):
+            builder.build_server_verifier(DNSName(san)).verify(leaf, [])
